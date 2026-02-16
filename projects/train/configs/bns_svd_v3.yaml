@@ -1,0 +1,129 @@
+# BNS SVD v3 Config — Shallow architecture with LayerNorm normalization
+#
+# Key changes from v2:
+# - normalize_svd: true — LayerNorm on SVD coefficients before dense network
+#   (NOT BatchNorm, which causes train/eval output collapse)
+# - branch_hidden_dims: shallow — minimal Linear→ReLU→Linear per branch (368K params)
+# - batch_size: 256 — larger batches for better gradient estimates
+# - Higher learning rate (1e-3) for faster convergence
+# - waveform_prob: 0.5 — more signal samples per batch
+# - min SNR raised to 30 for initial training
+#
+# Root cause fix: BatchNorm (norm_type='batch') causes the model to exploit
+# batch-level statistics during training. In eval mode, fixed running stats
+# collapse the output to a constant, giving AUROC=0.5. LayerNorm normalizes
+# per-sample, so train/eval behavior is consistent.
+
+model:
+  class_path: train.model.SupervisedDecimatedAframe
+  init_args:
+    arch:
+      class_path: architectures.supervised.SupervisedDecimatedSVDNet
+      init_args:
+        num_branches: 4
+        n_svd: [400, 400, 200, 350]
+        # Shallow dense network — fewer params, faster generalization
+        branch_hidden_dims: shallow
+        branch_embed_dim: [32, 32, 32, 32]
+        dropout: 0.1
+        per_ifo_svd: true
+        svd_basis_path: /fred/oz480/mcoughli/data/bns/svd_bases_v4.h5
+        freeze_svd: true
+        # LayerNorm on SVD coefficients — stable normalization
+        normalize_svd: true
+    metric:
+      class_path: train.metrics.TimeSlideAUROC
+      init_args:
+        max_fpr: 1e-3
+        pool_length: 8
+
+    weight_decay: 1e-5
+    learning_rate: 1e-3
+    pct_lr_ramp: 0.05
+data:
+  class_path: train.data.supervised.DecimatedTimeDomainSupervisedAframeDataset
+  init_args:
+    background_dir: /fred/oz480/mcoughli/data/bns_o3
+    waveforms_dir: /fred/oz480/mcoughli/data/bns
+    ifos: [H1, L1]
+    sample_rate: 2048
+    batches_per_epoch: 200
+    num_files_per_batch: 5
+    chunk_size: 1000
+    chunks_per_epoch: 10
+    batch_size: 256
+    kernel_length: 64
+    psd_length: 20
+    fduration: 2
+    schedule: [[0, 32, 128], [32, 56, 256], [56, 60, 512], [60, 64, 2048]]
+    # Higher signal fraction for more gradient signal
+    waveform_prob: 0.5
+    swap_prob: 0.014
+    mute_prob: 0.055
+    left_pad: 62.95
+    right_pad: 0.05
+    fftlength: 2
+    # Bright SNRs — minimum 30 for initial training
+    snr_sampler:
+      class_path: ml4gw.distributions.PowerLaw
+      init_args:
+        minimum: 30
+        maximum: 100
+        index: -3
+    waveform_sampler:
+      class_path: train.data.waveforms.WaveformLoader
+      init_args:
+        training_waveform_path: /fred/oz480/mcoughli/data/bns/train_waveforms.h5
+        val_waveform_file: /fred/oz480/mcoughli/data/bns/val_waveforms.h5
+    dec:
+      class_path: ml4gw.distributions.Cosine
+    psi:
+      class_path: torch.distributions.Uniform
+      init_args:
+        low: 0
+        high: 3.14159
+        validate_args: false
+    phi:
+      class_path: torch.distributions.Uniform
+      init_args:
+        low: 0
+        high: 6.28318
+        validate_args: false
+    valid_stride: 0.5
+    num_valid_views: 3
+    valid_livetime: 14400
+    # Rescale validation signals to minimum SNR 30, matching training
+    val_snr: 30
+
+trainer:
+  logger:
+    - class_path: lightning.pytorch.loggers.CSVLogger
+      init_args:
+        save_dir: /fred/oz480/mcoughli/runs/bns_svd_v3
+        flush_logs_every_n_steps: 10
+        name: "bns_svd_v3_logs"
+
+  callbacks:
+    - class_path: train.callbacks.SVDUnfreezeCallback
+      init_args:
+        unfreeze_epoch: 200
+        svd_lr_factor: 0.01
+    - class_path: lightning.pytorch.callbacks.EarlyStopping
+      init_args:
+        monitor: "valid_auroc"
+        mode: "max"
+        patience: 50
+    - class_path: train.callbacks.ModelCheckpoint
+      init_args:
+        monitor: "valid_auroc"
+        mode: "max"
+        save_top_k: 1
+        save_last: true
+        auto_insert_metric_name: false
+    - class_path: train.callbacks.SaveAugmentedBatch
+  accelerator: auto
+  max_epochs: 300
+  check_val_every_n_epoch: 1
+  log_every_n_steps: 10
+  enable_progress_bar: true
+  benchmark: true

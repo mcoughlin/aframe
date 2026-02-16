@@ -137,6 +137,12 @@ class BaseAframeDataset(pl.LightningDataModule):
         valid_livetime:
             Total livetime in seconds of the validation data
             to be generated via timeslides.
+        val_snr:
+            Minimum SNR for validation signals. If set, validation
+            signals are rescaled using the estimated PSD so their
+            network SNR is at least this value. Signals already
+            above this SNR are kept at their natural amplitude.
+            If ``None``, signals are injected at natural amplitude.
         chunks_per_epoch:
             Number of chunks of waveforms to load from disk
             each epoch. Not used if generating waveforms
@@ -181,6 +187,7 @@ class BaseAframeDataset(pl.LightningDataModule):
         num_valid_views: int = 4,
         min_valid_duration: float = 15000,
         valid_livetime: float = (3600 * 12),
+        val_snr: Optional[float] = None,
         max_num_workers: int = 6,
         # dataloading args
         chunks_per_epoch: int = 1,
@@ -628,6 +635,17 @@ class BaseAframeDataset(pl.LightningDataModule):
         else:
             X = X[::step][: len(signals)]
             psd = psd[::step][: len(signals)]
+
+        # Rescale validation signals to a minimum SNR if specified.
+        # This ensures signals are detectable regardless of the
+        # PSD mismatch between generation and validation background.
+        if self.hparams.val_snr is not None:
+            rescaler = aug.SnrRescaler(
+                self.hparams.sample_rate,
+                self.hparams.highpass,
+                self.hparams.lowpass,
+            )
+            signals = rescaler(signals, psd, self.hparams.val_snr)
 
         # create `num_view` instances of the injection on top of
         # the background, each showing a different, overlapping

@@ -164,10 +164,11 @@ class TimeSpectrogramDomainSupervisedAframeDataset(SupervisedAframeDataset):
         super().__init__(*args, **kwargs)
         self.schedule = torch.tensor(schedule, dtype=torch.int)
 
-        if self.schedule.shape[0] != 2:
+        if self.schedule.shape[0] < 2:
             raise ValueError(
                 "TimeSpectrogramDomainSupervisedAframeDataset requires "
-                f"exactly 2 schedule views, but got {self.schedule.shape[0]}."
+                "at least 2 schedule views, but got "
+                f"{self.schedule.shape[0]}."
             )
 
         self.split = split
@@ -183,12 +184,23 @@ class TimeSpectrogramDomainSupervisedAframeDataset(SupervisedAframeDataset):
             split=self.split,
         )
 
-        self.qtransform = SingleQTransform(
-            duration=self.schedule[0, 1].item(),
-            sample_rate=self.schedule[0, 2].item(),
-            q=self.q,
-            spectrogram_shape=self.spectrogram_shape,
-        )
+        # Build a Q-transform for each segment except the last one
+        # (the last segment stays as raw timeseries)
+        self.num_spec_segments = self.schedule.shape[0] - 1
+        self.qtransforms = torch.nn.ModuleList()
+        for i in range(self.num_spec_segments):
+            duration = (
+                self.schedule[i, 1].item() - self.schedule[i, 0].item()
+            )
+            sample_rate = self.schedule[i, 2].item()
+            self.qtransforms.append(
+                SingleQTransform(
+                    duration=duration,
+                    sample_rate=sample_rate,
+                    q=self.q,
+                    spectrogram_shape=self.spectrogram_shape,
+                )
+            )
 
     def build_val_batches(self, background, signals):
         X_bg, X_inj, psds = super().build_val_batches(background, signals)
@@ -206,16 +218,19 @@ class TimeSpectrogramDomainSupervisedAframeDataset(SupervisedAframeDataset):
             X_bg = self.decimator(X_bg)
             X_fg = self.decimator(X_fg)
 
-        # converting first segment of timeseries to q transform
-        X_bg_spec = self.qtransform(X_bg[0])
-        X_fg_spec = []
-        for X in range(X_fg[0].shape[0]):
-            qt = self.qtransform(X_fg[0][X])
-            X_fg_spec.append(qt)
-        X_fg_spec = torch.stack(X_fg_spec)
+        # Convert all segments except the last to spectrograms
+        X_bg_specs = []
+        X_fg_specs = []
+        for i in range(self.num_spec_segments):
+            X_bg_specs.append(self.qtransforms[i](X_bg[i]))
+            fg_spec = []
+            for v in range(X_fg[i].shape[0]):
+                fg_spec.append(self.qtransforms[i](X_fg[i][v]))
+            X_fg_specs.append(torch.stack(fg_spec))
 
-        # first input is timeseries and second input is spectrogram
-        return (X_bg[1], X_bg_spec), (X_fg[1], X_fg_spec)
+        # Last segment stays as timeseries
+        ts_idx = self.num_spec_segments
+        return (X_bg[ts_idx], *X_bg_specs), (X_fg[ts_idx], *X_fg_specs)
 
     def inject(self, X, waveforms=None):
         X, y, psds = super().inject(X, waveforms)
@@ -223,8 +238,79 @@ class TimeSpectrogramDomainSupervisedAframeDataset(SupervisedAframeDataset):
         if self.decimator is not None:
             X = self.decimator(X)
 
-        # converting first segment of timeseries to q transform
-        X_spec = self.qtransform(X[0])
+        # Convert all segments except the last to spectrograms
+        X_specs = []
+        for i in range(self.num_spec_segments):
+            X_specs.append(self.qtransforms[i](X[i]))
 
-        # first input is timeseries and second input is spectrogram
-        return (X[1], X_spec), y
+        # Last segment stays as timeseries
+        ts_idx = self.num_spec_segments
+        return (X[ts_idx], *X_specs), y
+
+
+class DecimatedTimeDomainSupervisedAframeDataset(SupervisedAframeDataset):
+    """
+    Dataset that decimates whitened strain into multiple time-domain
+    segments at different sample rates using ml4gw's Decimator.
+
+    This is designed for long-duration signals like BNS inspirals
+    where early inspiral (low frequency) can be represented at lower
+    sample rates while late inspiral/merger requires full sample rate.
+
+    Each segment is returned as a separate tensor, suitable for
+    multi-branch architectures like SupervisedDecimatedResNet.
+
+    Args:
+        schedule:
+            Decimation schedule as list of [start_time, end_time,
+            target_sample_rate]. E.g. [[0,32,128],[32,56,256],
+            [56,60,512],[60,64,2048]].
+    """
+
+    def __init__(
+        self,
+        schedule: list[list[int]],
+        *args,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.schedule = torch.tensor(schedule, dtype=torch.int)
+
+        if self.schedule.shape[0] < 2:
+            raise ValueError(
+                "DecimatedTimeDomainSupervisedAframeDataset requires "
+                "at least 2 schedule segments, but got "
+                f"{self.schedule.shape[0]}."
+            )
+
+    def build_transforms(self, *args, **kwargs):
+        super().build_transforms(*args, **kwargs)
+        self.decimator = Decimator(
+            sample_rate=self.hparams.sample_rate,
+            schedule=self.schedule,
+            split=True,
+        )
+
+    def build_val_batches(self, background, signals):
+        X_bg, X_inj, psds = super().build_val_batches(background, signals)
+
+        # whiten backgrounds and injections
+        X_bg = self.whitener(X_bg, psds)
+        X_fg = []
+        for inj in X_inj:
+            inj = self.whitener(inj, psds)
+            X_fg.append(inj)
+        X_fg = torch.stack(X_fg)
+
+        # decimate into segments
+        X_bg = self.decimator(X_bg)
+        X_fg = self.decimator(X_fg)
+
+        # return as tuples of segments
+        return tuple(X_bg), tuple(X_fg)
+
+    def inject(self, X, waveforms=None):
+        X, y, psds = super().inject(X, waveforms)
+        X = self.whitener(X, psds)
+        X = self.decimator(X)
+        return tuple(X), y

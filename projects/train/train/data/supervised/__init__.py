@@ -1,4 +1,5 @@
 from .time_frequency_domain import (
+    DecimatedTimeDomainSupervisedAframeDataset,
     FrequencyDomainSupervisedAframeDataset,
     SpectrogramDomainSupervisedAframeDataset,
     TimeSpectrogramDomainSupervisedAframeDataset,
